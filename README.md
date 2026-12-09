@@ -37,17 +37,35 @@ or `en_US-ryan-high` are good starting points. Then drop in a book.
 In Chrome or Edge, use **⋮ → Install page as app** (or the install icon in the address bar)
 to get a real window with its own icon, no browser chrome.
 
+### Live on GitHub Pages
+
+This repository deploys to **https://p-haritsa.github.io/lector/** from the `gh-pages` branch.
+To push a new build after changing anything:
+
+```bash
+npm run deploy
+```
+
+Pages cannot set COOP/COEP headers, which is normally fatal for WebAssembly threads. The service
+worker in the build supplies them itself, so the deployed site is cross-origin isolated and runs
+synthesis at full speed. Check Settings in the running app: it should report several cores.
+
+Two repository settings have to be on, both under **Settings** on GitHub:
+
+1. **Visibility: public.** GitHub Pages only serves private repositories on a paid plan.
+2. **Pages → Source: "Deploy from a branch" → `gh-pages` / `(root)`.**
+
 ### Getting it onto an Android phone
 
 A browser only grants offline support and fast multi-threaded synthesis to a page served from
 `https://` or `localhost`. Over a plain `http://192.168.x.x` LAN address, Android will run the
 app but **will not** make it work offline. Three ways round that, best first:
 
-1. **Build the Android app** — see `WRAPPERS.md`. A WebView app is a secure context, so
-   everything works, and you get a normal installable APK. This is the real answer.
-2. **Put `dist/` on any free static host with HTTPS** (GitHub Pages, Netlify drop, Cloudflare
-   Pages). Open it on the phone once, "Add to Home screen", and it is self-contained from then
-   on — one page load's worth of internet, ever.
+1. **Open the GitHub Pages URL above** and use the browser menu's *Add to Home screen*. HTTPS
+   means the service worker installs, so after that first load it is self-contained — one page
+   load's worth of internet, ever.
+2. **Build the Android app** — see `WRAPPERS.md`. A WebView app is a secure context too, and
+   gives you background audio and a normal installable APK.
 3. **Trust the LAN address temporarily:** on the phone open `chrome://flags`, find
    *Insecure origins treated as secure*, add `http://192.168.x.x:4173`, relaunch. Fine for a
    try-out, not for daily use.
