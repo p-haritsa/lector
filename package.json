@@ -1,0 +1,33 @@
+{
+  "name": "lector",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Offline PDF/EPUB to audiobook reader with neural text-to-speech",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --port 4173",
+    "start": "npm run build && npm run preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test:e2e": "node tests/e2e.cjs",
+    "test:offline": "node tests/offline.cjs",
+    "serve:dist": "node tests/static-host.cjs"
+  },
+  "dependencies": {
+    "fflate": "^0.8.4",
+    "idb": "^8.0.4",
+    "onnxruntime-web": "^1.18.0",
+    "pdfjs-dist": "^4.10.38",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  },
+  "license": "MIT"
+}
