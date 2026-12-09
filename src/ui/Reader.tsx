@@ -24,7 +24,20 @@ const sameAsChapterTitle = (sentence: string, title?: string) => {
 /** How far ahead of the playhead to keep audio rendered. */
 const AHEAD = 14;
 const AHEAD_TRIGGER = 8;
-const BATCH = 12;
+// Small on purpose. A sentence you are waiting to hear jumps the queue, but
+// the batch already in the worker still finishes first, so the batch size is
+// the worst-case wait before playback resumes.
+const BATCH = 4;
+
+/** Rough wall-clock, for telling someone a 10-hour render is a 10-hour render. */
+const fmtEta = (ms: number) => {
+  const sec = Math.round(ms / 1000);
+  if (sec < 90) return `${sec} s`;
+  const min = Math.round(sec / 60);
+  if (min < 90) return `${min} min`;
+  const hr = min / 60;
+  return hr < 10 ? `${hr.toFixed(1)} h` : `${Math.round(hr)} h`;
+};
 
 export function Reader(props: {
   book: Book;
@@ -46,7 +59,7 @@ export function Reader(props: {
   const [bulk, setBulk] = useState<{ done: number; total: number } | null>(null);
   const [voiceId, setVoiceId] = useState('');
   /** Measured synthesis speed for the current voice on this device. */
-  const [speed, setSpeed] = useState<{ factor: number; clips: number } | null>(null);
+  const [speed, setSpeed] = useState<{ factor: number; clips: number; msPer: number } | null>(null);
   const [speedHintOff, setSpeedHintOff] = useState(false);
   const [installedVoices, setInstalled] = useState<string[]>([]);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -90,6 +103,10 @@ export function Reader(props: {
     const offChunk = engine.on('chunk', (i) => {
       setCached((prev) => { const n = new Set(prev); n.add(i); return n; });
       setCachedCount((c) => c + 1);
+      // Move the whole-book counter on every sentence. Per batch it sat at 0
+      // for minutes on a long book and looked like nothing was happening; the
+      // batch below still writes the authoritative figure afterwards.
+      setBulk((b) => (b ? { ...b, done: Math.min(b.done + 1, b.total) } : b));
       // keep the "x audio / y MB" readout honest without hammering IndexedDB
       if (statsTimer === undefined) {
         statsTimer = self.setTimeout(() => { statsTimer = undefined; void refreshStats(); }, 2500);
@@ -98,7 +115,8 @@ export function Reader(props: {
     const offStats = engine.on('stats', (st) => {
       // Enough of a sample to be worth acting on, not a single slow first clip.
       setSpeed(st.rendered >= 6 && st.audioSec >= 15
-        ? { factor: st.ms / 1000 / st.audioSec, clips: st.rendered }
+        ? { factor: st.ms / 1000 / st.audioSec, clips: st.rendered,
+            msPer: st.ms / st.rendered }
         : null);
     });
     const offErr = engine.on('error', (m) => setError(m));
@@ -124,7 +142,7 @@ export function Reader(props: {
       } finally {
         setStatus('');
       }
-    });
+    }, { urgent: true });
   }, [sentences, voiceId, cached, book.id]);
 
   // attach player once we know the voice and have the text
@@ -200,19 +218,36 @@ export function Reader(props: {
     const todo: number[] = [];
     for (let i = from; i < end; i++) if (!cached.has(i)) todo.push(i);
     if (!todo.length) { setStatus('already fully rendered'); return; }
+
+    // Say the number out loud before committing someone's evening to it.
+    if (speed && speed.msPer * todo.length > 20 * 60 * 1000) {
+      const eta = fmtEta(speed.msPer * todo.length);
+      const ok = confirm(
+        `Rendering ${todo.length.toLocaleString()} sentences with this voice will take about `
+        + `${eta} on this device, and it has to stay open.\n\n`
+        + 'A lightweight voice from the Voices tab is several times faster.\n\nStart anyway?');
+      if (!ok) return;
+    }
+
     setBulk({ done: 0, total: todo.length });
     let done = 0;
     for (let k = 0; k < todo.length; k += BATCH) {
       if (cancelBulk.current) break;
       const slice = todo.slice(k, k + BATCH).map((i) => ({ index: i, text: sentences[i].text }));
-      await engine.render(book.id, voiceId, slice, lengthScale);
+      // Queued, not called directly: this used to run alongside the playback
+      // render, so two jobs raced for one worker and the sentence being waited
+      // on could not get ahead of the book.
+      await new Promise<void>((res, rej) => {
+        engine.enqueue(() => engine.render(book.id, voiceId, slice, lengthScale)
+          .then(res, rej));
+      });
       done += slice.length;
       setBulk({ done, total: todo.length });
     }
     cancelBulk.current = false;
     setBulk(null);
     await refreshStats();
-  }, [sentences, voiceId, cached, book.id, refreshStats]);
+  }, [sentences, voiceId, cached, book.id, refreshStats, speed]);
   const cancelBulk = useRef(false);
 
   // ---- export ----
@@ -338,7 +373,9 @@ export function Reader(props: {
 
           {bulk ? (
             <button className="btn sm" onClick={() => { cancelBulk.current = true; engine.cancel(); }}>
-              <IcSpinner /> {Math.round((bulk.done / bulk.total) * 100)}% — stop
+              <IcSpinner />{' '}
+              {(() => { const q = (bulk.done / bulk.total) * 100;
+                        return q < 10 ? q.toFixed(1) : Math.round(q); })()}% — stop
             </button>
           ) : (
             <>
@@ -353,19 +390,26 @@ export function Reader(props: {
             </>
           )}
         </div>
-        {speed && speed.factor > 0.9 && !bulk && !speedHintOff && (
+        {speed && speed.factor > 0.9 && !speedHintOff && (
           <div className="note warn" style={{ margin: '0 0 7px' }}>
             This voice takes <strong>{speed.factor.toFixed(1)}&times; longer than real time</strong>{' '}
-            to synthesise on this device, so listening straight through will keep pausing.
-            Render the book first with <strong>Whole book</strong>, or pick a lightweight voice
-            in the Voices tab.
+            to synthesise on this device
+            {bulk
+              ? <>, so this render needs roughly{' '}
+                  <strong>{fmtEta(speed.msPer * (bulk.total - bulk.done))}</strong> more with the
+                  app open. A lightweight voice from the Voices tab is several times faster.</>
+              : <>, so listening straight through will keep pausing.
+                  Render the book first with <strong>Whole book</strong>, or pick a lightweight
+                  voice in the Voices tab.</>}
             <button className="btn sm" style={{ marginLeft: 10 }}
                     onClick={() => setSpeedHintOff(true)}>Dismiss</button>
           </div>
         )}
         <div className="status">
           {bulk
-            ? <>Rendering {bulk.done} of {bulk.total} sentences — you can keep listening</>
+            ? <>Rendering {bulk.done.toLocaleString()} of {bulk.total.toLocaleString()} sentences
+                {speed && <> · about {fmtEta(speed.msPer * (bulk.total - bulk.done))} left</>}
+                {' — you can keep listening'}</>
             : state.waiting
               ? <><b>Synthesising…</b> playback starts in a moment</>
               : status || <>{Math.round(pct)}% through · {cachedCount}/{sentences.length} sentences rendered</>}

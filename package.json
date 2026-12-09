@@ -15,6 +15,7 @@
     "serve:dist": "node tests/static-host.cjs",
     "deploy": "bash scripts/deploy-pages.sh",
     "test:kokoro": "node tests/kokoro.cjs",
+    "test:layout": "node tests/layout.cjs",
     "test:live": "node tests/live.cjs"
   },
   "dependencies": {

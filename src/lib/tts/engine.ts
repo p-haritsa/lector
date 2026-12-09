@@ -362,9 +362,18 @@ class Engine {
     });
   }
 
-  /** Serialise render requests; later requests queue behind the running one. */
-  enqueue(fn: () => Promise<void>) {
-    this.queue.push(fn);
+  /**
+   * Serialise render requests; later requests queue behind the running one.
+   *
+   * `urgent` puts the request at the FRONT of the queue. Playback uses it: a
+   * whole-book render is thousands of sentences, and the one sentence you are
+   * waiting to hear must not sit behind all of them. The batch already running
+   * still finishes first — the worker renders one batch at a time — so bulk
+   * batches are kept small to bound that wait.
+   */
+  enqueue(fn: () => Promise<void>, opts?: { urgent?: boolean }) {
+    if (opts?.urgent) this.queue.unshift(fn);
+    else this.queue.push(fn);
     void this.drain();
   }
 

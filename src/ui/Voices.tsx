@@ -1,19 +1,27 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { engine } from '../lib/tts/engine';
 import { VOICES, voiceById, voiceLabel, type VoiceInfo } from '../lib/tts/voices';
 import {
   KOKORO_MODEL, KOKORO_VOICES, KOKORO_VOICE_BYTES, kokoroId, isKokoro,
+  kokoroVoiceById, kokoroVoiceName,
   type KokoroVoice,
 } from '../lib/tts/kokoro';
 import { playPreview, stopPreview } from '../lib/tts/preview';
 import { labelFor } from '../lib/tts/label';
 import { fmtBytes } from '../lib/audio/wav';
 import { aKey, clearAudio, db, voiceEngine, type Settings, type StoredVoice } from '../lib/db';
-import { IcCheck, IcDownload, IcMic, IcPlay, IcSpinner, IcTrash, IcPlus } from './icons';
+import { IcDownload, IcPlay, IcSpinner, IcTrash, IcPlus } from './icons';
 import { inFrame } from '../lib/env';
 import { bundledVoices, installBundled, type BundledVoice } from '../lib/tts/bundled';
 
 const PREVIEW = 'This is how I will read your books. The quick brown fox jumps over the lazy dog.';
+
+/** Piper ids carry the speaker name lowercased with underscores — "amy",
+ *  "hfc_female". Kokoro's are already written for people to read. */
+const niceName = (n: string) => {
+  const t = n.replace(/_/g, ' ');
+  return t.charAt(0).toUpperCase() + t.slice(1);
+};
 
 /** Kokoro groups, in the order asked for: American, then British, then the rest. */
 const GROUPS = [
@@ -199,10 +207,74 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
       setError(`Import failed: ${(e as Error).message}`);
     }
   };
+  /** Catalogue ids, so a side-loaded voice can be told from a listed one. */
+  const catalogued = useMemo(() => new Set([
+    ...KOKORO_VOICES.map((v) => kokoroId(v.id)),
+    ...VOICES.map((v) => v.id),
+  ]), []);
+
+  const installedK = installed.filter((v) => voiceEngine(v) === 'kokoro');
+  const installedP = installed.filter(
+    (v) => voiceEngine(v) !== 'kokoro' && catalogued.has(v.id));
+  const custom = installed.filter((v) => !catalogued.has(v.id));
+  // A voice you have is shown once, at the top of its engine's list, so the
+  // browse lists below never repeat it.
+  const browseK = shownK.filter((v) => !have.has(kokoroId(v.id)));
+  const browseP = shown.filter((v) => !have.has(v.id));
+
+  const CHIP = { inuse: 'In use', installed: 'Installed', included: 'Included' } as const;
+
+  /** A stored voice's display name and its one meta line, from whichever
+   *  catalogue it came from; falls back to what was stored for side-loads. */
+  const describe = (v: StoredVoice) => {
+    if (voiceEngine(v) === 'kokoro') {
+      const k = kokoroVoiceById(kokoroVoiceName(v.id));
+      return {
+        name: k?.name ?? kokoroVoiceName(v.id),
+        rec: !!k?.rec,
+        meta: [k?.country ?? k?.langName, k && (k.female ? 'female' : 'male'),
+               'natural', `${fmtBytes(v.bytes)} + shared model`]
+          .filter(Boolean).join(' · '),
+      };
+    }
+    const pv = voiceById(v.id);
+    return {
+      name: niceName(pv?.name ?? v.name ?? v.id),
+      rec: !!pv?.rec,
+      meta: [pv?.country ?? v.language, pv?.quality ?? v.quality, 'lightweight',
+             fmtBytes(v.bytes)].filter(Boolean).join(' · '),
+    };
+  };
 
   const bar = (id: string) => busy?.id === id && (
-    <div className="bar" style={{ marginTop: 7 }}>
+    <div className="bar" style={{ marginTop: 9 }}>
       <i style={{ width: `${Math.round((busy.loaded / Math.max(1, busy.total)) * 100)}%` }} />
+    </div>
+  );
+
+  /**
+   * One voice, whatever its engine and whatever state it is in. Everything
+   * stacks: name, then a single dim meta line, then the buttons on their own
+   * row. Nothing sits beside the name, so a long name on a narrow phone
+   * wraps like a sentence instead of squeezing the row until the actions
+   * overlap the text.
+   */
+  const card = (o: {
+    id: string; name: string; meta: ReactNode; rec?: boolean;
+    chip?: 'inuse' | 'installed' | 'included' | null;
+    warn?: ReactNode; actions: ReactNode;
+  }) => (
+    <div className={`vcard${o.chip === 'inuse' ? ' is-current' : ''}`} key={o.id}>
+      <div className="vcard-top">
+        <span className="vcard-name">{o.name}</span>
+        {o.chip && <span className={`chip ${o.chip}`}>{CHIP[o.chip]}</span>}
+      </div>
+      <div className="vcard-meta">
+        {o.rec && <><span className="rec">Good for books</span> · </>}{o.meta}
+      </div>
+      {o.warn && <div className="vcard-warn">{o.warn}</div>}
+      {bar(o.id)}
+      <div className="vcard-acts">{o.actions}</div>
     </div>
   );
 
@@ -211,6 +283,46 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
       {listening === id ? <IcSpinner /> : <IcPlay size={15} />} Listen
     </button>
   );
+
+  const getBtn = (id: string, onClick: () => void) => (
+    <button className="btn sm primary" onClick={onClick} disabled={!!busy}>
+      {busy?.id === id
+        ? <>{fmtBytes(busy.loaded)} / {fmtBytes(busy.total)}</>
+        : <><IcDownload /> Get</>}
+    </button>
+  );
+
+  /** What you can do with a voice you already have. */
+  const installedActions = (v: StoredVoice) => (
+    <>
+      <button className="btn sm" onClick={() => void preview(v.id)} disabled={!!previewing}>
+        {previewing === v.id ? <IcSpinner /> : <IcPlay size={15} />} Preview
+      </button>
+      {props.settings.voiceId !== v.id && (
+        <button className="btn sm primary" onClick={() => void props.patch({ voiceId: v.id })}>
+          Use for reading
+        </button>
+      )}
+      <button className="btn sm danger spacer" title={`Delete ${labelFor(v.id)}`}
+              onClick={async () => {
+                if (!confirm(`Delete ${labelFor(v.id)}?`)) return;
+                await engine.deleteVoice(v.id);
+                await refresh();
+              }}>
+        <IcTrash />
+      </button>
+    </>
+  );
+
+  const installedCard = (v: StoredVoice) => {
+    const d = describe(v);
+    return card({
+      // no "good for books" here: you already have it, so it recommends nothing
+      id: v.id, name: d.name, meta: d.meta,
+      chip: props.settings.voiceId === v.id ? 'inuse' : 'installed',
+      actions: installedActions(v),
+    });
+  };
 
   return (
     <div className="wrap">
@@ -222,78 +334,18 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
 
       {error && <div className="note err">{error}</div>}
 
-      {installed.length > 0 && (
-        <>
-          <h2 className="sec">Installed</h2>
-          {installed.map((v) => {
-            const kind = voiceEngine(v);
-            const isDefault = props.settings.voiceId === v.id;
-            const label = labelFor(v.id);
-            return (
-              <div className="row-item" key={v.id}>
-                <IcMic />
-                <div className="grow">
-                  <div className="n">
-                    {label}{' '}
-                    <span className="badge">{kind === 'kokoro' ? 'natural' : 'lightweight'}</span>
-                    {isDefault && <span className="badge ok">default</span>}
-                  </div>
-                  <div className="d">
-                    {v.id} · {fmtBytes(v.bytes)}
-                    {kind === 'kokoro' && ' + shared model'}
-                  </div>
-                </div>
-                <button className="btn sm" onClick={() => void preview(v.id)} disabled={!!previewing}>
-                  {previewing === v.id ? <IcSpinner /> : <IcPlay size={15} />} Preview
-                </button>
-                {!isDefault && (
-                  <button className="btn sm" onClick={() => void props.patch({ voiceId: v.id })}>
-                    Make default
-                  </button>
-                )}
-                <button className="btn sm danger" title="Delete"
-                        onClick={async () => {
-                          if (!confirm(`Delete voice ${v.id}?`)) return;
-                          await engine.deleteVoice(v.id);
-                          await refresh();
-                        }}>
-                  <IcTrash />
-                </button>
-              </div>
-            );
-          })}
-        </>
-      )}
-
-      {bundled && bundled.some((v) => !have.has(v.id)) && (
-        <>
-          <h2 className="sec">Included with this app</h2>
-          {bundled.filter((v) => !have.has(v.id)).map((v) => (
-            <div className="row-item" key={v.id}>
-              <IcMic />
-              <div className="grow">
-                <div className="n">{v.name} <span className="badge">no download needed</span></div>
-                <div className="d">
-                  {v.language} · {v.quality} · {fmtBytes(v.bytes)}, already part of this app
-                </div>
-                {bar(v.id)}
-              </div>
-              <button className="btn sm primary" disabled={!!busy} onClick={() => void getBundled(v)}>
-                {busy?.id === v.id
-                  ? <>{fmtBytes(busy.loaded)} / {fmtBytes(busy.total)}</>
-                  : <><IcCheck /> Use this voice</>}
-              </button>
-            </div>
-          ))}
-        </>
-      )}
-
       {inFrame ? (
         <>
+          {installed.length > 0 && (
+            <>
+              <h2 className="sec">Your voices</h2>
+              <div className="vlist">{installed.map(installedCard)}</div>
+            </>
+          )}
           <h2 className="sec">Add a voice</h2>
           <div className="note">
             The voice catalogue needs to reach the model index, which this preview frame blocks.
-            {bundled ? ' Use the included voice above, or add' : ' Add'} a voice from files
+            {bundled ? ' Use the included voice below, or add' : ' Add'} a voice from files
             below — they all work the same once installed.
           </div>
         </>
@@ -311,9 +363,13 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
                   {fmtBytes(KOKORO_VOICE_BYTES)}.</>}
           </div>
 
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+          {/* Yours first, and never hidden by the group picker below: the
+              filter is for browsing, not for finding what you already have. */}
+          <div className="vlist">{installedK.map(installedCard)}</div>
+
+          <div className="filters">
             <input type="text" placeholder="Search all voices…" value={query}
-                   onChange={(e) => setQuery(e.target.value)} style={{ flex: '1 1 180px' }} />
+                   onChange={(e) => setQuery(e.target.value)} />
             {!query.trim() && (
               <>
                 <select value={group} onChange={(e) => setGroup(e.target.value as typeof group)}>
@@ -328,48 +384,36 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
             )}
           </div>
 
-          {shownK.length === 0 && <div className="note">No voices match that search.</div>}
+          {browseK.length === 0 && (
+            <div className="note">
+              {query.trim() ? 'No voices match that search.' : 'You already have all of these.'}
+            </div>
+          )}
 
-          {shownK.map((v) => {
+          <div className="vlist">{browseK.map((v) => {
             const id = kokoroId(v.id);
-            const installedAlready = have.has(id);
-            return (
-              <div className="row-item" key={id}>
-                <div className="grow">
-                  <div className="n">
-                    {v.name} · {v.female ? 'female' : 'male'}
-                    {/* "American"/"British" already name the language, but
-                        "Other languages" and a search do not, so say it there */}
-                    {(query.trim() || group === 'other') && <> · {v.langName}</>}{' '}
-                    {v.rec && <span className="badge">for books</span>}
-                    {installedAlready && <span className="badge ok">installed</span>}
-                    {v.support !== 'full' && <span className="badge warn">poor</span>}
-                  </div>
-                  <div className="d">
-                    {v.grade && <>grade {v.grade} · </>}
-                    {fmtBytes(KOKORO_VOICE_BYTES)}
-                    {v.support !== 'full' && (
-                      v.espeak === 'cmn'
-                        ? ' · this app phonemises with espeak-ng, which drops Mandarin tone marks'
-                        : v.espeak === 'ja'
-                          ? ' · espeak-ng mis-reads Japanese here; the result runs far too long'
-                          : ' · espeak-ng does not cover this language well')}
-                  </div>
-                  {bar(id)}
-                </div>
-                {listenBtn(id)}
-                {installedAlready ? (
-                  <span style={{ color: 'var(--ok)' }}><IcCheck /></span>
-                ) : (
-                  <button className="btn sm primary" onClick={() => void getKokoro(v)} disabled={!!busy}>
-                    {busy?.id === id
-                      ? <>{fmtBytes(busy.loaded)} / {fmtBytes(busy.total)}</>
-                      : <><IcDownload /> Get</>}
-                  </button>
-                )}
-              </div>
-            );
-          })}
+            // "American" and "British" already say the language; the other
+            // group and a free search do not, so name it there.
+            // The picker above already says American or British, so naming the
+            // country again on every card says nothing; the other group and a
+            // free search span languages, so there it is the useful part.
+            const where = (query.trim() || group === 'other') ? v.langName : null;
+            return card({
+              id, name: v.name,
+              // Everything is a pick until you ask for all of them, and a badge
+              // every row carries is not a badge.
+              rec: v.rec && (showAllK || !!query.trim()),
+              meta: [where, v.female ? 'female' : 'male', v.grade && `grade ${v.grade}`,
+                     fmtBytes(KOKORO_VOICE_BYTES)].filter(Boolean).join(' · '),
+              warn: v.support !== 'full' && (
+                v.espeak === 'cmn'
+                  ? 'This app phonemises with espeak-ng, which drops Mandarin tone marks.'
+                  : v.espeak === 'ja'
+                    ? 'espeak-ng mis-reads Japanese here; the result runs far too long.'
+                    : 'espeak-ng does not cover this language well.'),
+              actions: <>{listenBtn(id)}{getBtn(id, () => void getKokoro(v))}</>,
+            });
+          })}</div>
 
           <h2 className="sec">
             Lightweight voices{' '}
@@ -383,9 +427,11 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
             One model per voice, {VOICES.length} voices across {languages.length} languages.
           </div>
 
+          <div className="vlist">{installedP.map(installedCard)}</div>
+
           {showPiper && (
             <>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '12px 0' }}>
+              <div className="filters">
                 <select value={lang} onChange={(e) => setLang(e.target.value)} disabled={!!query.trim()}>
                   {languages.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
                 </select>
@@ -396,30 +442,38 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
                 )}
               </div>
 
-              {shown.map((v) => (
-                <div className="row-item" key={v.id}>
-                  <div className="grow">
-                    <div className="n">
-                      {voiceLabel(v)} {v.rec && <span className="badge">for books</span>}
-                      {have.has(v.id) && <span className="badge ok">installed</span>}
-                    </div>
-                    <div className="d">{v.id} · {fmtBytes(v.bytes)} download</div>
-                    {bar(v.id)}
-                  </div>
-                  {listenBtn(v.id)}
-                  {have.has(v.id) ? (
-                    <span style={{ color: 'var(--ok)' }}><IcCheck /></span>
-                  ) : (
-                    <button className="btn sm primary" onClick={() => void get(v)} disabled={!!busy}>
-                      {busy?.id === v.id
-                        ? <>{fmtBytes(busy.loaded)} / {fmtBytes(busy.total)}</>
-                        : <><IcDownload /> Get</>}
-                    </button>
-                  )}
-                </div>
-              ))}
+              <div className="vlist">{browseP.map((v) => card({
+                id: v.id, name: niceName(v.name),
+                rec: v.rec && (showAll || !!query.trim()),
+                meta: [v.country, v.quality, `${fmtBytes(v.bytes)} download`].join(' · '),
+                actions: <>{listenBtn(v.id)}{getBtn(v.id, () => void get(v))}</>,
+              }))}</div>
             </>
           )}
+        </>
+      )}
+
+      {!inFrame && custom.length > 0 && (
+        <>
+          <h2 className="sec">Added by you</h2>
+          <div className="vlist">{custom.map(installedCard)}</div>
+        </>
+      )}
+
+      {bundled && bundled.some((v) => !have.has(v.id)) && (
+        <>
+          <h2 className="sec">Included with this app</h2>
+          <div className="vlist">{bundled.filter((v) => !have.has(v.id)).map((v) => card({
+            id: v.id, name: v.name, chip: 'included',
+            meta: `${v.language} · ${v.quality} · ${fmtBytes(v.bytes)}, already inside this app`,
+            actions: (
+              <button className="btn sm primary" disabled={!!busy} onClick={() => void getBundled(v)}>
+                {busy?.id === v.id
+                  ? <>{fmtBytes(busy.loaded)} / {fmtBytes(busy.total)}</>
+                  : <>Add this voice</>}
+              </button>
+            ),
+          }))}</div>
         </>
       )}
 
