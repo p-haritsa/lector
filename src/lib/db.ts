@@ -48,16 +48,56 @@ export interface AudioChunk {
   bytes: number;
 }
 
+/** Which engine a stored voice drives. Piper voices carry their own model; */
+/** Kokoro voices carry only a style vector and share one model from `models`. */
+export type EngineKind = 'piper' | 'kokoro';
+
+/**
+ * Model bytes are stored as a Blob, not an ArrayBuffer. IndexedDB aborts on
+ * ArrayBuffer values over ~127 MB (measured), which Kokoro's model exceeds and
+ * Piper's "high" voices come within 13 MB of; Blobs have no such ceiling.
+ * Records written before this change still hold ArrayBuffers, so reads accept
+ * either — see `modelBytes`.
+ */
+export type ModelData = Blob | ArrayBuffer;
+
+export async function modelBytes(m: ModelData): Promise<ArrayBuffer> {
+  return m instanceof Blob ? m.arrayBuffer() : m;
+}
+
 export interface StoredVoice {
   id: string;
   name: string;
   language: string;
   quality: string;
   bytes: number;
-  model: ArrayBuffer;
-  config: unknown;
+  /** Piper only: the voice's own VITS model. */
+  model?: ModelData;
+  /** Piper only: the .onnx.json that came with the model. */
+  config?: unknown;
+  addedAt: number;
+  /** Absent on voices stored before the Kokoro engine existed: those are Piper. */
+  engine?: EngineKind;
+  /** Kokoro only: 510 x 256 float32 style matrix. */
+  style?: ArrayBuffer;
+  /** Kokoro only: which shared model in `models` this voice needs. */
+  modelId?: string;
+  /** Kokoro only: espeak-ng voice to phonemise with. */
+  espeak?: string;
+  /** Kokoro only: output rate, since it differs from Piper's. */
+  sampleRate?: number;
+}
+
+/** A model shared by many voices, stored once. */
+export interface StoredModel {
+  id: string;
+  bytes: number;
+  model: ModelData;
   addedAt: number;
 }
+
+/** Voices saved before the engine field existed are Piper voices. */
+export const voiceEngine = (v: StoredVoice): EngineKind => v.engine ?? 'piper';
 
 export interface Settings {
   key: 'settings';
@@ -75,6 +115,7 @@ interface LectorDB extends DBSchema {
   sentences: { key: string; value: Sentence; indexes: { byBook: string } };
   audio: { key: string; value: AudioChunk; indexes: { byBookVoice: [string, string] } };
   voices: { key: string; value: StoredVoice };
+  models: { key: string; value: StoredModel };
   settings: { key: string; value: Settings };
 }
 
@@ -92,15 +133,31 @@ let dbp: Promise<IDBPDatabase<LectorDB>> | null = null;
 
 export function db() {
   if (!dbp) {
-    dbp = openDB<LectorDB>('lector', 1, {
+    dbp = openDB<LectorDB>('lector', 2, {
+      // Each step is guarded by name so an upgrade from any earlier version
+      // adds only what is missing and leaves existing books and voices alone.
       upgrade(d) {
-        d.createObjectStore('books', { keyPath: 'id' });
-        const s = d.createObjectStore('sentences', { keyPath: 'key' });
-        s.createIndex('byBook', 'bookId');
-        const a = d.createObjectStore('audio', { keyPath: 'key' });
-        a.createIndex('byBookVoice', ['bookId', 'voiceId']);
-        d.createObjectStore('voices', { keyPath: 'id' });
-        d.createObjectStore('settings', { keyPath: 'key' });
+        if (!d.objectStoreNames.contains('books')) {
+          d.createObjectStore('books', { keyPath: 'id' });
+        }
+        if (!d.objectStoreNames.contains('sentences')) {
+          const s = d.createObjectStore('sentences', { keyPath: 'key' });
+          s.createIndex('byBook', 'bookId');
+        }
+        if (!d.objectStoreNames.contains('audio')) {
+          const a = d.createObjectStore('audio', { keyPath: 'key' });
+          a.createIndex('byBookVoice', ['bookId', 'voiceId']);
+        }
+        if (!d.objectStoreNames.contains('voices')) {
+          d.createObjectStore('voices', { keyPath: 'id' });
+        }
+        // v2: shared models, so Kokoro's one model is not copied per voice.
+        if (!d.objectStoreNames.contains('models')) {
+          d.createObjectStore('models', { keyPath: 'id' });
+        }
+        if (!d.objectStoreNames.contains('settings')) {
+          d.createObjectStore('settings', { keyPath: 'key' });
+        }
       },
     });
   }
@@ -180,6 +237,32 @@ export async function audioStats(bookId: string, voiceId: string) {
     duration: rows.reduce((a, r) => a + r.duration, 0),
     have: new Set(rows.map((r) => r.index)),
   };
+}
+
+/** Shared models, kept once however many voices use them. */
+export async function hasModel(id: string) {
+  const d = await db();
+  return !!(await d.getKey('models', id));
+}
+
+export async function getModel(id: string): Promise<StoredModel | undefined> {
+  const d = await db();
+  return d.get('models', id);
+}
+
+export async function putModel(id: string, model: ArrayBuffer) {
+  const d = await db();
+  const blob = new Blob([model]);
+  await d.put('models', { id, model: blob, bytes: blob.size, addedAt: Date.now() });
+}
+
+/** Removes a shared model only once no stored voice still needs it. */
+export async function deleteModelIfUnused(id: string): Promise<boolean> {
+  const d = await db();
+  const voices = await d.getAll('voices');
+  if (voices.some((v) => v.modelId === id)) return false;
+  await d.delete('models', id);
+  return true;
 }
 
 export async function storageUsage() {

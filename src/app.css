@@ -105,8 +105,11 @@ button { cursor: pointer; }
 .badge {
   font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; font-weight: 700;
   background: var(--bg-elev2); color: var(--text-dim); padding: 2px 7px; border-radius: 5px;
+  /* a badge that splits across two lines reads as two badges */
+  white-space: nowrap; display: inline-block;
 }
 .badge.ok { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
+.badge.warn { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
 .bar { height: 4px; background: var(--bg-elev2); border-radius: 4px; overflow: hidden; }
 .bar > i { display: block; height: 100%; background: var(--accent); border-radius: 4px; transition: width .25s; }
 

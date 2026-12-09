@@ -6,7 +6,8 @@ import {
 import { engine } from '../lib/tts/engine';
 import { player } from '../lib/audio/player';
 import { concatWavs, fmtTime, fmtBytes } from '../lib/audio/wav';
-import { voiceById, voiceLabel, VOICES } from '../lib/tts/voices';
+import { voiceById, VOICES } from '../lib/tts/voices';
+import { shortLabelFor } from '../lib/tts/label';
 import {
   IcBack, IcList, IcPlay, IcPause, IcPrev, IcNext, IcBack15, IcFwd30,
   IcDownload, IcSpinner, IcTrash,
@@ -44,6 +45,9 @@ export function Reader(props: {
   const [status, setStatus] = useState('');
   const [bulk, setBulk] = useState<{ done: number; total: number } | null>(null);
   const [voiceId, setVoiceId] = useState('');
+  /** Measured synthesis speed for the current voice on this device. */
+  const [speed, setSpeed] = useState<{ factor: number; clips: number } | null>(null);
+  const [speedHintOff, setSpeedHintOff] = useState(false);
   const [installedVoices, setInstalled] = useState<string[]>([]);
   const bodyRef = useRef<HTMLDivElement>(null);
   const curRef = useRef<HTMLElement | null>(null);
@@ -91,9 +95,15 @@ export function Reader(props: {
         statsTimer = self.setTimeout(() => { statsTimer = undefined; void refreshStats(); }, 2500);
       }
     });
+    const offStats = engine.on('stats', (st) => {
+      // Enough of a sample to be worth acting on, not a single slow first clip.
+      setSpeed(st.rendered >= 6 && st.audioSec >= 15
+        ? { factor: st.ms / 1000 / st.audioSec, clips: st.rendered }
+        : null);
+    });
     const offErr = engine.on('error', (m) => setError(m));
     const offState = player.on(setState);
-    return () => { clearTimeout(statsTimer); offChunk(); offErr(); offState(); };
+    return () => { clearTimeout(statsTimer); offChunk(); offStats(); offErr(); offState(); };
   }, [refreshStats]);
 
   // ---- render-ahead ----
@@ -120,6 +130,8 @@ export function Reader(props: {
   // attach player once we know the voice and have the text
   useEffect(() => {
     if (!sentences || !voiceId) return;
+    setSpeed(null);
+    setSpeedHintOff(false);
     player.attach(book.id, voiceId, sentences.length, (from) => ensureAhead(from));
     player.setRate(settings.rate);
     player.setBounds(Infinity);
@@ -256,10 +268,9 @@ export function Reader(props: {
         <select value={voiceId} onChange={(e) => setVoiceId(e.target.value)} title="Voice"
                 style={{ maxWidth: 160 }}>
           {installedVoices.length === 0 && <option value="">no voice</option>}
-          {installedVoices.map((id) => {
-            const v = voiceById(id);
-            return <option key={id} value={id}>{v ? voiceLabel(v) : id}</option>;
-          })}
+          {installedVoices.map((id) => (
+            <option key={id} value={id}>{shortLabelFor(id)}</option>
+          ))}
         </select>
       </div>
 
@@ -342,6 +353,16 @@ export function Reader(props: {
             </>
           )}
         </div>
+        {speed && speed.factor > 0.9 && !bulk && !speedHintOff && (
+          <div className="note warn" style={{ margin: '0 0 7px' }}>
+            This voice takes <strong>{speed.factor.toFixed(1)}&times; longer than real time</strong>{' '}
+            to synthesise on this device, so listening straight through will keep pausing.
+            Render the book first with <strong>Whole book</strong>, or pick a lightweight voice
+            in the Voices tab.
+            <button className="btn sm" style={{ marginLeft: 10 }}
+                    onClick={() => setSpeedHintOff(true)}>Dismiss</button>
+          </div>
+        )}
         <div className="status">
           {bulk
             ? <>Rendering {bulk.done} of {bulk.total} sentences — you can keep listening</>

@@ -2,23 +2,32 @@
 
 Turn any PDF or EPUB into an audiobook, with a neural voice, entirely on your own device.
 
-No account. No server. No per-character fees. After a one-time voice download
-(~60 MB) you can put the device in aeroplane mode forever and nothing changes.
+No account. No server. No per-character fees. After a one-time voice download you can put the
+device in aeroplane mode forever and nothing changes.
 
 ```
-PDF / EPUB  ──►  text extraction  ──►  sentences  ──►  espeak-ng  ──►  Piper VITS  ──►  audio
-                 pdf.js / fflate      your device      (WASM)          (ONNX, WASM)
+PDF / EPUB ─► text extraction ─► sentences ─► espeak-ng ─┬─► Kokoro-82M ──► audio
+               pdf.js / fflate    your device   (WASM)    │   (ONNX, GPU or WASM)
+                                  phonemes only           └─► Piper VITS ──► audio
+                                                              (ONNX, WASM)
 ```
+
+espeak-ng only turns text into phonemes — it expands "Dr." and "1927" and never produces any
+sound. All the speaking is done by the neural model.
 
 ## What it does
 
-- **Reads PDFs and EPUBs aloud** with a natural neural voice (Piper), not a robotic system voice.
+- **Reads PDFs and EPUBs aloud** with a neural voice, not a robotic system voice. Two engines:
+  **Kokoro-82M** for naturalness, **Piper** for speed — see [Engines](#engines).
 - **Follows along.** The sentence being spoken is highlighted; tap any sentence to jump there.
 - **Chapters** are taken from the PDF outline or the EPUB navigation document, so you can skip around.
 - **Two modes**, per book: stream as you listen (starts in a couple of seconds), or render the
   whole book up front for gapless offline playback.
 - **Works offline**, including synthesising sentences it has never seen before.
-- **176 voices in 63 languages.** Download them in-app, or side-load the files with no network at all.
+- **54 natural voices and 176 lightweight ones**, across 63 languages. Download in-app, or
+  side-load the files with no network at all.
+- **Hear a voice before downloading it.** Every voice has a Listen button; the natural voices'
+  samples ship with the app, so previewing costs nothing and works offline.
 - **Export** any chapter as a WAV file to play elsewhere.
 - Speed 0.7×–2×, three themes, adjustable text size, lock-screen controls, resumes where you left off.
 
@@ -94,33 +103,88 @@ deployment without putting 60 MB into every build.
 | `src/lib/parse/pdf.ts` | Rebuilds lines and paragraphs from pdf.js glyph runs. Finds running heads by page geometry, repairs hyphenation, reads the PDF outline for chapters. |
 | `src/lib/parse/epub.ts` | Unzips the EPUB, walks the spine, strips footnotes and nav furniture, takes chapter titles from the nav document or NCX. |
 | `src/lib/parse/text.ts` | Normalises typography and splits sentences, guarding abbreviations ("Dr.", "Prof.", "U.S.A.") and decimals ("$4.50"). |
-| `src/lib/tts/worker.ts` | espeak-ng phonemisation then Piper VITS inference, both WASM, off the main thread. |
+| `src/lib/tts/worker.ts` | espeak-ng phonemisation, then inference on whichever engine the voice belongs to, off the main thread. Tries WebGPU for Kokoro and falls back to WASM. |
+| `src/lib/tts/kokoro.ts` | The Kokoro catalogue and the phoneme-to-token vocabulary, generated from the model card so the grades are not invented. |
+| `src/lib/tts/preview.ts` | Voice samples: bundled clips for Kokoro, streamed from the Piper index for Piper. |
 | `src/lib/audio/player.ts` | Joins cached sentences into ~45 s segments so playback survives a locked screen, while per-sentence offsets keep highlighting exact. |
 | `public/sw.js` | Offline cache, and adds the COOP/COEP headers that unlock WASM threads even on a host that cannot set headers. |
 | `src/lib/env.ts` | Detects a sandboxed frame, where downloads, service workers and threads are unavailable, so the UI stops offering them. |
 
-Books, sentences, generated audio and voice models all live in IndexedDB.
+Books, sentences, generated audio and voice models all live in IndexedDB. Model bytes are stored
+as Blobs, not ArrayBuffers: IndexedDB aborts on ArrayBuffer values over about 127 MB, which
+Kokoro's model exceeds and Piper's "high" voices come within 13 MB of.
+
+### Engines
+
+| | Kokoro-82M | Piper |
+|---|---|---|
+| Sounds like | a person reading | a clear but flat narrator |
+| Download | 156 MB once, then 0.5 MB per voice | 60–120 MB per voice |
+| Voices from that | 54 | 1 |
+| Licence | Apache-2.0 | MIT |
+| Phonemes from | espeak-ng (the same WASM both use) | espeak-ng |
+
+Both engines share one phonemiser, which is why adding Kokoro cost no extra download. Every
+phoneme espeak-ng emits for `en-us` and `en-gb-x-rp` is in Kokoro's vocabulary — verified by
+diffing the two inventories — so the mapping is a plain lookup with no substitutions.
+
+Kokoro was trained with its own phonemiser (misaki), not espeak-ng, and that shows up outside
+English. Measured phoneme coverage: English, Spanish, Italian, Portuguese and Hindi 100%, French
+96%, Japanese 93%, Mandarin 82%. Mandarin loses its tone markers entirely, so those voices are
+labelled in the UI rather than quietly shipped as working.
 
 ### Speed
 
-On a 4-core desktop, synthesis runs at about **0.15× realtime** — roughly six seconds of speech
-per second of compute. A 10-hour audiobook renders in about 1.5 hours in the background, and
-streaming never has to wait. Phones are slower but still comfortably faster than playback.
+All figures measured in a real browser on a 4-core cloud container, which is slower than a
+desktop and probably faster than a phone. The app measures itself too — Settings shows the rate
+it is actually achieving on your device, and the reader warns you if it falls behind playback.
 
-Threads need a cross-origin-isolated page. The service worker arranges that; if you ever see
-"single-threaded" in Settings, the page is not isolated — measured at **0.53× realtime** on one
-core, so streaming still outruns playback, but a whole-book render takes about three times longer.
+| Engine | Rate | What that means |
+|---|---|---|
+| Piper, 4 threads | **0.15x realtime** | ~7 s of speech per second of compute; a 10-hour book renders in ~1.5 h |
+| Kokoro fp16, 4 threads | **0.92x realtime** | just outruns listening, so a book streams but with little margin |
+| Kokoro fp16, 1 thread | slower than playback | pre-render with **Whole book** instead of streaming |
+
+Under 1x means synthesis outruns listening. Kokoro at 0.92x clears that bar on four cores but
+not by much, which is why Piper is kept: on a slow phone it is the engine that still streams.
+
+Threads need a cross-origin-isolated page. The service worker arranges that; if Settings ever
+says "single-threaded", the page is not isolated and everything is several times slower.
+
+Two measurements that shaped the build, both counter-intuitive:
+
+- **The int8 models are a trap.** Kokoro ships 82 MB and 88 MB quantised builds alongside the
+  156 MB fp16 one. Natively the quantised builds are 3x *slower* than fp16 (1.24x vs 0.43x), and
+  in WASM they are worse than 10x realtime — unusable. The largest file is the fast one.
+- **No GPU, for now.** ONNX Runtime has a WebGPU backend, but the default `onnxruntime-web`
+  bundle does not register it, and the `onnxruntime-web/webgpu` entry point — which costs 9 MB
+  more WASM — then fails on current Chrome because ORT 1.18 calls `requestAdapterInfo()`, a
+  WebGPU method that has since been removed from the standard. Shipping that would have added
+  9 MB for a path that cannot work. A newer ONNX Runtime fixes it but moves its asset layout, so
+  it is a separate piece of work.
+
+Kokoro pads every clip with about 0.4 s of near-silence at each end. Left alone that becomes a
+dead gap between every sentence, so the worker trims it and the player inserts its own short
+pause instead.
 
 ## Tests
 
 ```bash
-npm run dev &            # for the functional suite
-npm run test:e2e         # 36 checks: parsing, sentence splitting, playback, seeking, persistence
+npm run dev &                              # for the functional suites
+BASE=http://localhost:5173 npm run test:e2e   # 36 checks: parsing, splitting, playback, seeking, persistence
+npm run test:kokoro                        # 19 checks: the Kokoro engine end to end
 
 npm run build
 npm run serve:dist &     # a plain static host with NO special headers
 npm run test:offline     # 13 checks: service worker, WASM threads, and synthesis with the network cut
 ```
+
+`test:kokoro` downloads the 156 MB model once, so it is the slow one. It checks the things that
+would be easy to get quietly wrong: that every espeak-ng phoneme maps to a Kokoro token, that the
+model is stored once rather than per voice and as a Blob rather than an ArrayBuffer, that
+switching voice reuses the loaded model instead of re-sending 156 MB, that a two-word sentence
+does not come out as a second of silence, and that deleting the last Kokoro voice reclaims the
+shared model.
 
 The offline suite genuinely disconnects the browser and then makes the app speak a sentence it
 has never rendered before, to prove nothing is phoning home.
@@ -132,10 +196,15 @@ gitignored; `node tests/make-fixtures.cjs` regenerates the sample PDF.
 
 Lector is MIT. It stands on:
 
+- [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) — the natural voices, Apache-2.0, by
+  hexgrad. ONNX builds from
+  [onnx-community](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX).
 - [Piper](https://github.com/rhasspy/piper) — VITS voice models, MIT, by Michael Hansen.
 - [espeak-ng](https://github.com/espeak-ng/espeak-ng) — phonemisation, GPLv3, used as a
   separately-compiled WASM binary.
 - [ONNX Runtime Web](https://onnxruntime.ai) — MIT. [pdf.js](https://mozilla.github.io/pdf.js/) — Apache-2.0.
 
-Individual voice models carry their own licences (mostly CC-BY or MIT); each voice's `MODEL_CARD`
-in the Piper repository has the details. Convert books you have the right to read.
+Individual Piper voices carry their own licences (mostly CC-BY or MIT); each voice's `MODEL_CARD`
+in the Piper repository has the details. The Kokoro voice grades quoted in the app are the model
+card's own estimates of training-data quality, not measurements of ours. Convert books you have
+the right to read.

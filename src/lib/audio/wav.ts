@@ -50,6 +50,12 @@ export async function concatWavs(parts: Blob[]): Promise<{ blob: Blob; offsets: 
   const bufs = await Promise.all(parts.map((p) => p.arrayBuffer()));
   const infos = bufs.map(readWavHeader);
   const sampleRate = infos[0]?.sampleRate ?? 22050;
+  // Audio is cached per (book, voice), so a segment never spans two voices and
+  // the rates always agree. Checked anyway: joining 22.05 kHz Piper clips to
+  // 24 kHz Kokoro ones would play at the wrong speed rather than fail loudly.
+  if (infos.some((i) => i.sampleRate !== sampleRate)) {
+    throw new Error('cannot join audio recorded at different sample rates');
+  }
   const total = infos.reduce((a, i) => a + i.dataBytes, 0);
   const out = new Uint8Array(44 + total);
   // header

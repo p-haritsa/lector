@@ -6,7 +6,7 @@
  *     even on a static host that cannot set headers. Without this, synthesis
  *     falls back to a single thread and runs several times slower.
  */
-const CACHE = 'lector-v2';
+const CACHE = 'lector-v3';
 
 // Everything is resolved against this worker's own location, so the app can be
 // served from a web root or from a sub-path such as /lector/ on GitHub Pages.
@@ -20,10 +20,16 @@ const CORE = [
   'manifest.webmanifest',
   'piper/piper_phonemize.wasm',
   'piper/piper_phonemize.data.wasm',
+  // ONNX Runtime loads exactly one of these per session: the threaded build on
+  // an isolated page, which this worker guarantees, and the other otherwise.
+  // Both are pre-cached because synthesis cannot start without the right one.
   'ort/ort-wasm-simd.wasm',
   'ort/ort-wasm-simd-threaded.wasm',
   'icons/icon.svg',
 ].map(at);
+
+// Deliberately NOT pre-cached: samples/*.mp3 (1.4 MB over 54 files), which are
+// cached as they are played.
 
 self.addEventListener('install', (e) => {
   e.waitUntil(

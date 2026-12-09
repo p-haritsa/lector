@@ -203,4 +203,3 @@ export const voiceById = (id: string) => VOICES.find((v) => v.id === id);
 export const voiceLabel = (v: VoiceInfo) =>
   `${v.name.replace(/_/g, " ")} \u00b7 ${v.country} \u00b7 ${v.quality}`;
 
-export const DEFAULT_VOICE = "en_US-amy-medium";

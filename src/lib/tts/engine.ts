@@ -1,7 +1,14 @@
 import TtsWorker from './worker?worker';
-import { db, aKey, type StoredVoice } from '../db';
+import {
+  db, aKey, getModel, hasModel, putModel, deleteModelIfUnused, voiceEngine,
+  modelBytes, type StoredVoice,
+} from '../db';
 import { encodeWav } from '../audio/wav';
 import { VOICES, VOICE_BASE, voiceById } from './voices';
+import {
+  KOKORO_MODEL, KOKORO_VOICE_BASE, KOKORO_VOICE_BYTES, kokoroVoiceById,
+  isKokoro, kokoroId, kokoroVoiceName,
+} from './kokoro';
 
 export interface RenderStats { rendered: number; ms: number; audioSec: number; }
 
@@ -35,6 +42,8 @@ class Engine {
 
   loadedVoice = '';
   sampleRate = 22050;
+  /** Which ONNX backend the worker ended up on, for the Settings tab. */
+  backend: 'wasm' | 'webgpu' = 'wasm';
   stats: RenderStats = { rendered: 0, ms: 0, audioSec: 0 };
 
   on<K extends keyof Events>(k: K, fn: Events[K]) {
@@ -65,6 +74,7 @@ class Engine {
     const type = msg.type as string;
     if (type === 'voiceReady') {
       this.sampleRate = msg.sampleRate as number;
+      this.backend = (msg.backend as 'wasm' | 'webgpu') ?? 'wasm';
       this.pending.get(msg.id as string)?.resolve(msg);
       this.pending.delete(msg.id as string);
     } else if (type === 'error') {
@@ -136,22 +146,24 @@ class Engine {
 
   async deleteVoice(id: string) {
     const d = await db();
+    const v = await d.get('voices', id);
     await d.delete('voices', id);
     if (this.loadedVoice === id) this.loadedVoice = '';
+    // Reclaim the shared model once the last voice needing it is gone.
+    if (v?.modelId) {
+      const freed = await deleteModelIfUnused(v.modelId);
+      if (freed && this.workerModelId === v.modelId) this.workerModelId = '';
+    }
   }
 
-  /** Download a voice from the Piper index. This is the only network call the app makes. */
-  async downloadVoice(id: string, onProgress?: (loaded: number, total: number) => void) {
-    const info = voiceById(id);
-    if (!info) throw new Error(`Unknown voice: ${id}`);
-    const base = `${VOICE_BASE}/${info.path}/${id}`;
-    const cfg = await fetch(`${base}.onnx.json`).then((r) => {
-      if (!r.ok) throw new Error(`Voice config download failed (${r.status})`);
-      return r.json();
-    });
-    const res = await fetch(`${base}.onnx`);
-    if (!res.ok || !res.body) throw new Error(`Voice download failed (${res.status})`);
-    const total = Number(res.headers.get('content-length')) || info.bytes;
+  /** Stream a URL into one buffer, reporting progress as it goes. */
+  private async fetchBytes(
+    url: string, fallbackTotal: number,
+    onProgress?: (loaded: number, total: number) => void,
+  ): Promise<ArrayBuffer> {
+    const res = await fetch(url);
+    if (!res.ok || !res.body) throw new Error(`Download failed (${res.status})`);
+    const total = Number(res.headers.get('content-length')) || fallbackTotal;
     const reader = res.body.getReader();
     const parts: Uint8Array[] = [];
     let loaded = 0;
@@ -162,10 +174,76 @@ class Engine {
       loaded += value.byteLength;
       onProgress?.(loaded, total);
     }
-    const model = new Uint8Array(loaded);
+    const out = new Uint8Array(loaded);
     let off = 0;
-    for (const p of parts) { model.set(p, off); off += p.byteLength; }
-    await this.importVoice(id, model.buffer, cfg, info.name, `${info.langName} (${info.country})`, info.quality);
+    for (const p of parts) { out.set(p, off); off += p.byteLength; }
+    return out.buffer;
+  }
+
+  /** Download a voice from the Piper index. This is the only network call the app makes. */
+  async downloadVoice(id: string, onProgress?: (loaded: number, total: number) => void) {
+    if (isKokoro(id)) return this.downloadKokoroVoice(kokoroVoiceName(id), onProgress);
+    const info = voiceById(id);
+    if (!info) throw new Error(`Unknown voice: ${id}`);
+    const base = `${VOICE_BASE}/${info.path}/${id}`;
+    const cfg = await fetch(`${base}.onnx.json`).then((r) => {
+      if (!r.ok) throw new Error(`Voice config download failed (${r.status})`);
+      return r.json();
+    });
+    const model = await this.fetchBytes(`${base}.onnx`, info.bytes, onProgress);
+    await this.importVoice(id, model, cfg, info.name, `${info.langName} (${info.country})`, info.quality);
+  }
+
+  /** Is the shared Kokoro model already on this device? */
+  kokoroModelReady() {
+    return hasModel(KOKORO_MODEL.id);
+  }
+
+  /**
+   * Add a Kokoro voice. The model is fetched only the first time; every voice
+   * after that is the half-megabyte style vector alone.
+   */
+  async downloadKokoroVoice(
+    voice: string,
+    onProgress?: (loaded: number, total: number) => void,
+  ) {
+    const info = kokoroVoiceById(voice);
+    if (!info) throw new Error(`Unknown voice: ${voice}`);
+    const needModel = !(await hasModel(KOKORO_MODEL.id));
+
+    // One progress scale across both files, so the bar does not jump back.
+    const styleTotal = KOKORO_VOICE_BYTES;
+    const grand = (needModel ? KOKORO_MODEL.bytes : 0) + styleTotal;
+
+    if (needModel) {
+      const model = await this.fetchBytes(
+        KOKORO_MODEL.url, KOKORO_MODEL.bytes,
+        (loaded) => onProgress?.(loaded, grand),
+      );
+      await putModel(KOKORO_MODEL.id, model);
+    }
+    const style = await this.fetchBytes(
+      `${KOKORO_VOICE_BASE}/${voice}.bin`, styleTotal,
+      (loaded) => onProgress?.((needModel ? KOKORO_MODEL.bytes : 0) + loaded, grand),
+    );
+    if (style.byteLength !== KOKORO_VOICE_BYTES) {
+      throw new Error(`Voice data looks wrong: ${style.byteLength} bytes`);
+    }
+
+    const d = await db();
+    await d.put('voices', {
+      id: kokoroId(voice),
+      name: info.name,
+      language: `${info.langName} (${info.country})`,
+      quality: info.grade ? `grade ${info.grade}` : 'natural',
+      bytes: style.byteLength,
+      addedAt: Date.now(),
+      engine: 'kokoro',
+      style,
+      modelId: KOKORO_MODEL.id,
+      espeak: info.espeak,
+      sampleRate: KOKORO_MODEL.sampleRate,
+    });
   }
 
   /** Store a voice from local files – lets the app work with no network at all. */
@@ -174,11 +252,15 @@ class Engine {
     name = id, language = '', quality = '',
   ) {
     const d = await db();
+    const blob = new Blob([model]);
     await d.put('voices', {
-      id, name, language, quality, bytes: model.byteLength,
-      model, config, addedAt: Date.now(),
+      id, name, language, quality, bytes: blob.size,
+      model: blob, config, addedAt: Date.now(), engine: 'piper',
     });
   }
+
+  /** Model id the worker currently holds, so a shared graph is sent only once. */
+  private workerModelId = '';
 
   async useVoice(id: string, threadsPref = 0) {
     if (this.loadedVoice === id) return;
@@ -186,21 +268,62 @@ class Engine {
     const d = await db();
     const v = await d.get('voices', id);
     if (!v) throw new Error(`Voice "${id}" is not downloaded yet`);
+    const kind = voiceEngine(v);
+
+    // A Piper voice *is* its model; a Kokoro voice points at a shared one.
+    const modelId = kind === 'kokoro' ? (v.modelId ?? KOKORO_MODEL.id) : id;
+    const transfer: Transferable[] = [];
+    const msg: Record<string, unknown> = {
+      type: 'setVoice', voiceId: id, engine: kind, modelId,
+      threads: threadCount(threadsPref),
+      // where the app is served from; the worker resolves its WASM against it
+      base: new URL('./', document.baseURI).href,
+    };
+
+    if (this.workerModelId !== modelId) {
+      let bytes: ArrayBuffer | undefined;
+      if (kind === 'kokoro') {
+        const m = await getModel(modelId);
+        if (!m) throw new Error('The Kokoro model is missing — re-add the voice.');
+        bytes = await modelBytes(m.model);
+      } else {
+        if (!v.model) throw new Error(`Voice "${id}" has no model data`);
+        // Copied, because the worker takes ownership of what it is sent.
+        bytes = (await modelBytes(v.model)).slice(0);
+      }
+      msg.model = bytes;
+      transfer.push(bytes);
+    }
+
+    if (kind === 'kokoro') {
+      if (!v.style) throw new Error(`Voice "${id}" has no style data`);
+      const style = v.style.slice(0);
+      msg.style = style;
+      msg.espeak = v.espeak;
+      msg.sampleRate = v.sampleRate ?? KOKORO_MODEL.sampleRate;
+      transfer.push(style);
+    } else {
+      msg.config = v.config;
+    }
+
     const msgId = `v${++this.seq}`;
-    const model = v.model.slice(0); // worker takes ownership of the copy
-    await new Promise((resolve, reject) => {
-      this.pending.set(msgId, { resolve, reject });
-      this.worker!.postMessage(
-        {
-          type: 'setVoice', id: msgId, voiceId: id, model, config: v.config,
-          threads: threadCount(threadsPref),
-          // where the app is served from; the worker resolves its WASM against it
-          base: new URL('./', document.baseURI).href,
-        },
-        [model],
-      );
-    });
+    msg.id = msgId;
+    try {
+      await new Promise((resolve, reject) => {
+        this.pending.set(msgId, { resolve, reject });
+        this.worker!.postMessage(msg, transfer);
+      });
+    } catch (e) {
+      // The worker may have torn down its session; force a resend next time.
+      this.workerModelId = '';
+      throw e;
+    }
+    this.workerModelId = modelId;
     this.loadedVoice = id;
+    // Throughput is a property of the voice, not the session: Kokoro and Piper
+    // differ by roughly ten times, so mixing their timings measures nothing.
+    this.stats = { rendered: 0, ms: 0, audioSec: 0 };
+    this.emit('stats', this.stats);
   }
 
   // ---- rendering ----------------------------------------------------------
@@ -267,3 +390,4 @@ class Engine {
 
 export const engine = new Engine();
 export { VOICES };
+export { KOKORO_VOICES, KOKORO_MODEL, isKokoro, kokoroId, kokoroVoiceName } from './kokoro';

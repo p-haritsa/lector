@@ -31,6 +31,27 @@ const check = (n, c, d = '') => { (c ? ok : bad).push(n); console.log(`${c ? 'PA
   check('service worker enables WASM threads on a host that cannot set headers', isoAfter,
         `crossOriginIsolated=${isoAfter}`);
 
+  // Everything the worker claims to pre-cache must actually be in the cache.
+  // A precache list naming a file that is not in the build fails silently —
+  // install still succeeds — and only shows up as broken synthesis offline.
+  const precache = await p.evaluate(async () => {
+    const names = await caches.keys();
+    const c = await caches.open(names[0]);
+    const have = (await c.keys()).map((r) => new URL(r.url).pathname);
+    const sw = await fetch('sw.js').then((r) => r.text());
+    const core = sw.split('const CORE = [')[1].split('].map(at)')[0];
+    const want = [...core.matchAll(/'([^']+)'/g)].map((m) => m[1])
+      .filter((x) => x !== './');
+    return {
+      cacheName: names[0],
+      missing: want.filter((w) => !have.some((h) => h.endsWith(w.replace(/^\.\//, '')))),
+      want: want.length,
+    };
+  });
+  check('everything the service worker pre-caches is really in the cache',
+        precache.missing.length === 0,
+        precache.missing.length ? precache.missing.join(', ') : `${precache.want} entries`);
+
   // ---- 3. set the app up while still online ----
   await p.waitForFunction(() => !!document.querySelector('input[type=file]'), null, { timeout: 15000 });
   await p.evaluate(async () => {
@@ -38,12 +59,28 @@ const check = (n, c, d = '') => { (c ? ok : bad).push(n); console.log(`${c ? 'PA
       fetch('/dev-models/en_US-amy-medium.onnx').then(r => r.arrayBuffer()),
       fetch('/dev-models/en_US-amy-medium.onnx.json').then(r => r.json()),
     ]);
-    const db = await new Promise((res, rej) => {
-      const r = indexedDB.open('lector', 1);
+    // Open whatever version the app created, rather than naming one here: a
+    // schema bump in the app would otherwise fail this with a VersionError.
+    // The app opens the database lazily, so wait for its stores to exist
+    // instead of racing it and creating an empty one by accident.
+    const open = () => new Promise((res, rej) => {
+      const r = indexedDB.open('lector');
       r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
     });
+    let db = await open();
+    for (let i = 0; i < 100 && !db.objectStoreNames.contains('voices'); i++) {
+      db.close();
+      await new Promise((r) => setTimeout(r, 100));
+      db = await open();
+    }
+    if (!db.objectStoreNames.contains('voices')) {
+      throw new Error('app never created its database');
+    }
     await new Promise((res, rej) => {
       const tx = db.transaction(['voices', 'settings'], 'readwrite');
+      // Written with no `engine` field and a raw ArrayBuffer model, exactly as
+      // a build before the Kokoro engine would have left it: this also checks
+      // that such records still load.
       tx.objectStore('voices').put({ id: 'en_US-amy-medium', name: 'amy', language: 'English (US)',
         quality: 'medium', bytes: model.byteLength, model, config: cfg, addedAt: Date.now() });
       tx.objectStore('settings').put({ key: 'settings', voiceId: 'en_US-amy-medium', rate: 1,
