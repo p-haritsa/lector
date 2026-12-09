@@ -105,7 +105,11 @@ const check = (n, c, d = '') => { (c ? ok : bad).push(n); console.log(`${c ? 'PA
   // let a few more sentences render, then note how many exist
   await p.waitForTimeout(4000);
   const before = await p.evaluate(async () => {
-    const db = await new Promise(r => { const q = indexedDB.open('lector', 1); q.onsuccess = () => r(q.result); });
+    // No version: the app owns the schema, and asking for an older one than it
+    // has raises VersionError. onerror must be wired or that error is silent and
+    // this promise simply never settles.
+    const db = await new Promise((res, rej) => { const q = indexedDB.open('lector');
+      q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
     return new Promise(r => { const t = db.transaction('audio').objectStore('audio').count(); t.onsuccess = () => r(t.result); });
   });
   console.log(`      cached clips before going offline: ${before}`);
@@ -146,7 +150,11 @@ const check = (n, c, d = '') => { (c ? ok : bad).push(n); console.log(`${c ? 'PA
   check('synthesises BRAND NEW speech with the network off', synthOffline, `sentence ${target} of ${total}`);
 
   const after = await p.evaluate(async () => {
-    const db = await new Promise(r => { const q = indexedDB.open('lector', 1); q.onsuccess = () => r(q.result); });
+    // No version: the app owns the schema, and asking for an older one than it
+    // has raises VersionError. onerror must be wired or that error is silent and
+    // this promise simply never settles.
+    const db = await new Promise((res, rej) => { const q = indexedDB.open('lector');
+      q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
     const n = await new Promise(r => { const t = db.transaction('audio').objectStore('audio').count(); t.onsuccess = () => r(t.result); });
     const a = document.querySelector('audio');
     return { clips: n, t: a?.currentTime, dur: a?.duration };

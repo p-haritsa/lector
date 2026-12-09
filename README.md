@@ -176,7 +176,7 @@ npm run test:kokoro                        # 19 checks: the Kokoro engine end to
 
 npm run build
 npm run serve:dist &     # a plain static host with NO special headers
-npm run test:offline     # 13 checks: service worker, WASM threads, and synthesis with the network cut
+npm run test:offline     # 14 checks: service worker, WASM threads, and synthesis with the network cut
 ```
 
 `test:kokoro` downloads the 156 MB model once, so it is the slow one. It checks the things that
