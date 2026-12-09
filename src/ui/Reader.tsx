@@ -355,9 +355,12 @@ export function Reader(props: {
         <div className="row">
           <button className="icon-btn" onClick={() => void jumpChapter(-1)} title="Previous chapter"><IcPrev /></button>
           <button className="icon-btn" onClick={() => void player.skipSeconds(-15)} title="Back 15s"><IcBack15 /></button>
-          <button className="play" onClick={() => void player.toggle()} disabled={!voiceId}
-                  title={state.playing ? 'Pause' : 'Play'}>
-            {state.waiting ? <IcSpinner /> : state.playing ? <IcPause /> : <IcPlay />}
+          <button className={`play${state.waiting ? ' busy' : ''}`}
+                  onClick={() => void player.toggle()} disabled={!voiceId}
+                  title={state.waiting ? 'Stop waiting' : state.playing ? 'Pause' : 'Play'}>
+            {/* A bare spinner here read as "nothing you can do"; it is a stop
+                control while waiting, with the ring showing work is happening. */}
+            {state.playing || state.waiting ? <IcPause /> : <IcPlay />}
           </button>
           <button className="icon-btn" onClick={() => void player.skipSeconds(30)} title="Forward 30s"><IcFwd30 /></button>
           <button className="icon-btn" onClick={() => void jumpChapter(1)} title="Next chapter"><IcNext /></button>
@@ -411,7 +414,9 @@ export function Reader(props: {
                 {speed && <> · about {fmtEta(speed.msPer * (bulk.total - bulk.done))} left</>}
                 {' — you can keep listening'}</>
             : state.waiting
-              ? <><b>Synthesising…</b> playback starts in a moment</>
+              ? <><b>Synthesising sentence {state.sentence + 1}</b>
+                  {speed && <> · about {fmtEta(speed.msPer)} per sentence</>}
+                  {' — tap the button to stop, or pick another sentence'}</>
               : status || <>{Math.round(pct)}% through · {cachedCount}/{sentences.length} sentences rendered</>}
         </div>
       </div>

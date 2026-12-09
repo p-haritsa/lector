@@ -181,7 +181,18 @@ export class Player {
     this.patch({ waiting: false });
   }
 
-  toggle() { return this.state.playing ? (this.pause(), Promise.resolve()) : this.resume(); }
+  /**
+   * Waiting counts as busy. While a sentence is still being synthesised
+   * `playing` is false, so this used to fall through to resume(), which just
+   * started the same wait again — there was no way to stop a pending play.
+   */
+  toggle() {
+    if (this.state.playing || this.state.waiting) {
+      this.pause();
+      return Promise.resolve();
+    }
+    return this.resume();
+  }
 
   async skipSentences(n: number) {
     const next = Math.max(0, Math.min(this.total - 1, this.state.sentence + n));

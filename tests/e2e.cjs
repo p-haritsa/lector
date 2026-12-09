@@ -150,6 +150,29 @@ const check = (name, cond, detail = '') => {
   await p.waitForTimeout(600);
   check('pause works', await p.evaluate(() => document.querySelector('audio')?.paused));
 
+  // ---- a play that is still WAITING for synthesis must be stoppable ----
+  // While a sentence is being synthesised `playing` is false, so toggle() fell
+  // through to resume() and started the very same wait again: on a slow voice
+  // the button span forever with no way to stop it. Driven through the real
+  // button, so the control path is what is tested, not just the method.
+  const stopWait = await p.evaluate(async () => {
+    const pl = window.__lector.player;
+    pl.pause();
+    pl.patch({ waiting: true });              // the pending-play state
+    // React re-renders asynchronously; one frame is not enough to read the DOM.
+    await new Promise((r) => setTimeout(r, 200));
+    const btn = document.querySelector('.player .play');
+    const looksLikeAControl = !btn.disabled && btn.classList.contains('busy');
+    btn.click();
+    await new Promise((r) => setTimeout(r, 300));
+    return { looksLikeAControl, waiting: pl.state.waiting, playing: pl.state.playing };
+  });
+  check('the button is a live control while waiting, not a bare spinner',
+        stopWait.looksLikeAControl);
+  check('a play still waiting for synthesis can be stopped',
+        stopWait.waiting === false && stopWait.playing === false,
+        `waiting=${stopWait.waiting} playing=${stopWait.playing}`);
+
   // ---- chapter drawer ----
   await p.click('.reader-head .icon-btn:nth-of-type(2)');
   await p.waitForSelector('.drawer', { timeout: 10000 });
