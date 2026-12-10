@@ -119,7 +119,7 @@ Kokoro's model exceeds and Piper's "high" voices come within 13 MB of.
 | | Kokoro-82M | Piper |
 |---|---|---|
 | Sounds like | a person reading | a clear but flat narrator |
-| Download | 156 MB once, then 0.5 MB per voice | 60–120 MB per voice |
+| Download | 82 MB once, then 0.5 MB per voice | 60–120 MB per voice |
 | Voices from that | 54 | 1 |
 | Licence | Apache-2.0 | MIT |
 | Phonemes from | espeak-ng (the same WASM both use) | espeak-ng |
@@ -142,20 +142,30 @@ it is actually achieving on your device, and the reader warns you if it falls be
 | Engine | Rate | What that means |
 |---|---|---|
 | Piper, 4 threads | **0.15x realtime** | ~7 s of speech per second of compute; a 10-hour book renders in ~1.5 h |
-| Kokoro fp16, 4 threads | **0.92x realtime** | just outruns listening, so a book streams but with little margin |
-| Kokoro fp16, 1 thread | slower than playback | pre-render with **Whole book** instead of streaming |
+| Kokoro q8f16, 4 threads | **~2x realtime** | slower than listening, so a long book wants pre-rendering |
+| Kokoro fp16, 4 threads | 1.36x realtime | faster, but **returns silence for some sentences** — not shipped |
 
-Under 1x means synthesis outruns listening. Kokoro at 0.92x clears that bar on four cores but
-not by much, which is why Piper is kept: on a slow phone it is the engine that still streams.
+Under 1x means synthesis outruns listening. Kokoro does not clear that bar, which is why Piper is
+kept: on a phone it is the engine that still streams. A phone is several times slower again — one
+measured **8.6x** with Kokoro, which is 4.5 h for a 500-sentence chapter.
 
 Threads need a cross-origin-isolated page. The service worker arranges that; if Settings ever
-says "single-threaded", the page is not isolated and everything is several times slower.
+says "single-threaded", the page is not isolated and everything is several times slower. Thread
+count past two buys little here: 1/2/4/6/8 threads measured 2.48/2.08/2.35/2.22/2.21x.
 
-Two measurements that shaped the build, both counter-intuitive:
+Three measurements that shaped the build:
 
-- **The int8 models are a trap.** Kokoro ships 82 MB and 88 MB quantised builds alongside the
-  156 MB fp16 one. Natively the quantised builds are 3x *slower* than fp16 (1.24x vs 0.43x), and
-  in WASM they are worse than 10x realtime — unusable. The largest file is the fast one.
+- **The fp16 build is faster and silently wrong.** It was shipped first because it is ~1.4x
+  quicker than the quantised builds. It also returns a waveform of all zeros for certain inputs:
+  5 of 32 ordinary sentences came back as perfectly silent audio, of the correct length, with a
+  correct 24 kHz header, on both voices tested, reproducibly. Every check at the time passed it,
+  because none of them listened. q8f16 and the int8 build render all 32 correctly, so the default
+  is **q8f16** — which also halves the download, 82 MB against 156 MB.
+- **An earlier note here claimed the quantised builds were "worse than 10x realtime" in WASM.
+  That was wrong.** It came from a benchmark that varied `numThreads` within one page, and ONNX
+  Runtime initialises its WASM runtime once per page, so every row after the first silently ran
+  at the first row's thread count. Measured properly, one configuration per page load, q8f16 is
+  ~2x realtime against fp16's 1.36x.
 - **No GPU, for now.** ONNX Runtime has a WebGPU backend, but the default `onnxruntime-web`
   bundle does not register it, and the `onnxruntime-web/webgpu` entry point — which costs 9 MB
   more WASM — then fails on current Chrome because ORT 1.18 calls `requestAdapterInfo()`, a
@@ -180,10 +190,10 @@ npm run test:offline     # 14 checks: service worker, WASM threads, and synthesi
 npm run test:layout      # 25 checks: the Voices tab at 320-1100px, with voices installed
 ```
 
-`test:kokoro` downloads the 156 MB model once, so it is the slow one. It checks the things that
+`test:kokoro` downloads the 82 MB model once, so it is the slow one. It checks the things that
 would be easy to get quietly wrong: that every espeak-ng phoneme maps to a Kokoro token, that the
 model is stored once rather than per voice and as a Blob rather than an ArrayBuffer, that
-switching voice reuses the loaded model instead of re-sending 156 MB, that a two-word sentence
+switching voice reuses the loaded model instead of re-sending 82 MB, that a two-word sentence
 does not come out as a second of silence, and that deleting the last Kokoro voice reclaims the
 shared model.
 

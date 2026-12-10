@@ -13,10 +13,17 @@
  */
 
 export const KOKORO_MODEL = {
-  /** fp16, not the int8 builds: measured 3x faster on CPU for 2x the bytes. */
-  url: 'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_fp16.onnx',
-  bytes: 163234740,
-  id: 'kokoro-v1.0-fp16',
+  /**
+   * q8f16, NOT fp16. The fp16 build is ~1.4x faster here, and it was shipped
+   * first for that reason, but it returns a waveform of all zeros for certain
+   * inputs: 5 of 32 real sentences came back as perfectly silent audio of the
+   * correct length and header, on both voices tested, reproducibly. q8f16 and
+   * the int8 build both render all 32 correctly; q8f16 is the smaller and
+   * marginally quicker of the two, and halves the download.
+   */
+  url: 'https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model_q8f16.onnx',
+  bytes: 86033585,
+  id: 'kokoro-v1.0-q8f16',
   sampleRate: 24000,
 } as const;
 

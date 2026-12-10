@@ -127,19 +127,46 @@ const check = (n, c, d = '') => {
     const rows = await Promise.all([0, 1, 2].map((i) => d.get('audio', L.aKey('k-book', 'kokoro:af_heart', i))));
     // read the rate straight out of the WAV header
     const head = new DataView(await rows[0].wav.slice(0, 44).arrayBuffer());
+    // Is there actually SOUND in there? A clip of the right length and header
+    // full of zeros passes every other check here and cannot be heard, which
+    // is exactly how a silent model build shipped.
+    const level = [];
+    for (const r of rows) {
+      // A render the worker refused stores nothing: report it, do not crash.
+      if (!r) { level.push({ nzPct: 0, peak: 0, rms: 0, missing: true }); continue; }
+      const dv = new DataView(await r.wav.arrayBuffer());
+      let nz = 0, n = 0, peak = 0, sum = 0;
+      for (let o = 44; o + 1 < dv.byteLength; o += 2) {
+        const v = dv.getInt16(o, true) / 32768;
+        n++; sum += v * v;
+        if (v !== 0) nz++;
+        if (Math.abs(v) > peak) peak = Math.abs(v);
+      }
+      level.push({ nzPct: +(100 * nz / n).toFixed(1), peak: +peak.toFixed(3),
+                   rms: +Math.sqrt(sum / n).toFixed(4) });
+    }
     return {
       count: st.count, duration: st.duration, backend: L.engine.backend,
-      rate: head.getUint32(24, true),
-      durations: rows.map((r) => r && Number(r.duration.toFixed(2))),
+      rate: head.getUint32(24, true), level,
+      durations: rows.map((r) => (r ? Number(r.duration.toFixed(2)) : null)),
       stats: L.engine.stats,
     };
   });
   check('all three sentences synthesised', syn.count === 3, `${syn.count}`);
   check('24 kHz in the WAV header', syn.rate === 24000, String(syn.rate));
   check('a short sentence produces short audio, not a degenerate clip',
-        syn.durations[1] > 0.3 && syn.durations[1] < 2.5, `"Two returned." = ${syn.durations[1]}s`);
+        syn.durations[1] !== null && syn.durations[1] > 0.3 && syn.durations[1] < 2.5,
+        `"Two returned." = ${syn.durations[1]}s`);
   check('silence trimmed: a 2-word clip is under a second of padding',
-        syn.durations[2] < 1.6, `"Chapter One" = ${syn.durations[2]}s`);
+        syn.durations[2] !== null && syn.durations[2] < 1.6,
+        `"Chapter One" = ${syn.durations[2]}s`);
+  // The checks that would have caught the silent fp16 build.
+  check('every clip carries actual sound, not zeros',
+        syn.level.every((l) => l.nzPct > 50 && l.rms > 0.01),
+        JSON.stringify(syn.level.map((l) => `${l.nzPct}% rms ${l.rms}`)));
+  check('speech sits at a sane level, not inaudible and not clipped',
+        syn.level.every((l) => l.peak > 0.05 && l.peak <= 1.0),
+        JSON.stringify(syn.level.map((l) => l.peak)));
   const rt = (syn.stats.ms / 1000) / syn.duration;
   console.log(`      backend=${syn.backend}  ${syn.duration.toFixed(1)}s audio  ${rt.toFixed(2)}x realtime`);
   console.log(`      clip durations: ${JSON.stringify(syn.durations)}`);

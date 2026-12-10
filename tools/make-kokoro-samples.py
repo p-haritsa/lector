@@ -7,7 +7,9 @@ Run from the repo root with the model and voice .bin files in a working dir:
 
     python3 tools/make-kokoro-samples.py <workdir> public/samples
 
-<workdir> must hold model_fp16.onnx and <voice>.bin for each voice wanted.
+<workdir> must hold model_q8f16.onnx and <voice>.bin for each voice wanted.
+The model must match KOKORO_MODEL in kokoro.ts, or the previews will not be
+what the app actually produces.
 Needs: pip install onnxruntime numpy soundfile phonemizer-fork espeakng-loader
 and ffmpeg on PATH for the mp3 encode.
 """
@@ -61,7 +63,7 @@ def main():
 
     so = ort.SessionOptions()
     so.intra_op_num_threads = os.cpu_count() or 4
-    sess = ort.InferenceSession(os.path.join(workdir, 'model_fp16.onnx'), so,
+    sess = ort.InferenceSession(os.path.join(workdir, 'model_q8f16.onnx'), so,
                                 providers=['CPUExecutionProvider'])
     backends = {}
     made, skipped = 0, []
@@ -85,6 +87,18 @@ def main():
             'speed': np.array([1.0], dtype=np.float32),
         })[0][0]
 
+        # Refuse a bad clip rather than ship one no one can hear: the fp16
+        # build returned all zeros for some inputs, and seven samples went out
+        # as full-scale noise before this was checked.
+        peak = float(np.max(np.abs(wav))) if len(wav) else 0.0
+        if not np.isfinite(wav).all():
+            sys.exit('%s: model returned a non-finite sample' % v['id'])
+        if peak < 1e-4:
+            sys.exit('%s: model returned silence' % v['id'])
+        # Match the app: scale down only when it would clip.
+        if peak > 1.0:
+            wav = wav * (0.99 / peak)
+
         # Trim the padding silence Kokoro leaves at both ends.
         nz = np.nonzero(np.abs(wav) > 0.005)[0]
         if len(nz):
@@ -99,8 +113,8 @@ def main():
                 check=True)
             os.unlink(tmp.name)
         made += 1
-        print('%-14s %5.2fs  %6.1f KB' % (v['id'], len(wav) / 24000,
-                                          os.path.getsize(dest) / 1024))
+        print('%-14s %5.2fs  %6.1f KB  peak %.2f' % (v['id'], len(wav) / 24000,
+                                                     os.path.getsize(dest) / 1024, peak))
 
     total = sum(os.path.getsize(os.path.join(outdir, f))
                 for f in os.listdir(outdir) if f.endswith('.mp3'))

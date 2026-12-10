@@ -181,7 +181,28 @@ async function synthKokoro(phonemes: string[], rate: number): Promise<Float32Arr
       // Playback rate is applied by the audio element, so synthesis stays at 1.
       speed: new ort.Tensor('float32', Float32Array.from([rate]), [1]),
     });
-    parts.push(trimSilence(new Float32Array(res[session.outputNames[0]].data as Float32Array), outRate));
+    const raw = new Float32Array(res[session.outputNames[0]].data as Float32Array);
+    /**
+     * Guard the output, because a bad one is INAUDIBLE rather than loud: the
+     * fp16 build used to return all zeros for certain inputs, and that came
+     * through as a clip of the right length with a correct header which every
+     * check passed and no one could hear. Treat it as the failure it is.
+     */
+    let peak = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const a = Math.abs(raw[i]);
+      if (!Number.isFinite(a)) throw new Error('synthesis produced a non-finite sample');
+      if (a > peak) peak = a;
+    }
+    if (peak < 1e-4) throw new Error('synthesis produced silence');
+    // Kokoro can overshoot full scale (measured 1.03), which clips and buzzes
+    // on the loudest syllable. Scale only when it would clip, so ordinary
+    // sentences keep their level and do not pump between sentences.
+    if (peak > 1) {
+      const g = 0.99 / peak;
+      for (let i = 0; i < raw.length; i++) raw[i] *= g;
+    }
+    parts.push(trimSilence(raw, outRate));
   }
   if (!parts.length) return new Float32Array(0);
   if (parts.length === 1) return parts[0];
@@ -332,9 +353,24 @@ self.onmessage = async (ev: MessageEvent) => {
           continue;
         }
         const t1 = performance.now();
-        const pcm = engineKind === 'kokoro'
-          ? await synthKokoro(got.phonemes, 1)
-          : await synthPiper(got.ids, lengthScale);
+        // Contain a bad sentence. synthKokoro throws rather than hand back
+        // silence, and without this one throw would abandon the rest of the
+        // batch: the skipped sentences would simply never exist, and playback
+        // waiting on one of them would wait for good.
+        let pcm: Float32Array;
+        try {
+          pcm = engineKind === 'kokoro'
+            ? await synthKokoro(got.phonemes, 1)
+            : await synthPiper(got.ids, lengthScale);
+        } catch (e) {
+          self.postMessage({
+            type: 'error', jobId,
+            message: `sentence ${items[k].index + 1} could not be synthesised: `
+              + String((e as Error)?.message ?? e),
+          });
+          self.postMessage({ type: 'chunk', jobId, index: items[k].index, empty: true });
+          continue;
+        }
         if (!pcm.length) {
           self.postMessage({ type: 'chunk', jobId, index: items[k].index, empty: true });
           continue;
