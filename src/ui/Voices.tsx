@@ -433,8 +433,16 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
               // Everything is a pick until you ask for all of them, and a badge
               // every row carries is not a badge.
               rec: v.rec && (showAllK || !!query.trim()),
+              // Say what pressing Get actually costs, not what the voice file
+              // weighs. The 510 KB style file IS the voice, but the first one
+              // you add drags the 82 MB shared model behind it, and a card
+              // that reads "510 KB" next to an 82 MB progress bar looks like
+              // a lie rather than a shared download.
               meta: [where, v.female ? 'female' : 'male', v.grade && `grade ${v.grade}`,
-                     fmtBytes(KOKORO_VOICE_BYTES)].filter(Boolean).join(' · '),
+                     modelReady
+                       ? fmtBytes(KOKORO_VOICE_BYTES)
+                       : `${fmtBytes(KOKORO_MODEL.bytes + KOKORO_VOICE_BYTES)} with shared model`,
+                    ].filter(Boolean).join(' · '),
               warn: v.support !== 'full' && (
                 v.espeak === 'cmn'
                   ? 'This app phonemises with espeak-ng, which drops Mandarin tone marks.'
