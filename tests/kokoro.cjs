@@ -194,6 +194,45 @@ const check = (n, c, d = '') => {
     const afterBoth = await L.engine.kokoroModelReady();
     return { afterOne, afterBoth };
   });
+  // ---- a voice installed against the superseded model ----
+  // The silent fp16 build is still on disk for anyone who installed a voice
+  // before it was replaced, and setVoice reads the model id off the VOICE, so
+  // without this it would go on using it and stay silent.
+  const stale = await p.evaluate(async () => {
+    const L = window.__lector;
+    await L.engine.downloadKokoroVoice('am_puck', () => {});
+    const d = await L.db();
+    const v = await d.get('voices', 'kokoro:am_puck');
+    await d.put('voices', { ...v, modelId: 'kokoro-v1.0-fp16' });
+    const after = await d.get('voices', 'kokoro:am_puck');
+    const flagged = L.engine.kokoroStale(after);
+    let refused = null;
+    try { await L.engine.useVoice('kokoro:am_puck'); refused = false; }
+    catch (e) { refused = String(e.message || e); }
+    // and the advertised recovery must work
+    await L.engine.downloadKokoroVoice('am_puck', () => {});
+    const fixed = await d.get('voices', 'kokoro:am_puck');
+    let plays = false;
+    try {
+      await L.engine.useVoice('kokoro:am_puck');
+      await L.engine.render('__u', 'kokoro:am_puck', [{ index: 0, text: 'Two returned.' }], 1);
+      const row = await d.get('audio', L.aKey('__u', 'kokoro:am_puck', 0));
+      const dv = new DataView(await row.wav.arrayBuffer());
+      let nz = 0, n = 0;
+      for (let o = 44; o + 1 < dv.byteLength; o += 2) { n++; if (dv.getInt16(o, true) !== 0) nz++; }
+      plays = n > 0 && nz / n > 0.5;
+      await L.clearAudio('__u');
+    } catch (e) { plays = String(e.message || e); }
+    return { flagged, refused, stillStale: L.engine.kokoroStale(fixed), plays };
+  });
+  check('a voice on the superseded model is spotted', stale.flagged === true);
+  check('and refused rather than quietly rendering silence',
+        typeof stale.refused === 'string' && /update/i.test(stale.refused),
+        String(stale.refused).slice(0, 60));
+  check('updating the voice clears it and audio comes back',
+        stale.stillStale === false && stale.plays === true,
+        `stale=${stale.stillStale} plays=${stale.plays}`);
+
   check('model kept while another voice still needs it', del.afterOne === true);
   check('model reclaimed once the last voice is deleted', del.afterBoth === false);
 

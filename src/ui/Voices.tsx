@@ -222,7 +222,15 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
   const browseK = shownK.filter((v) => !have.has(kokoroId(v.id)));
   const browseP = shown.filter((v) => !have.has(v.id));
 
-  const CHIP = { inuse: 'In use', installed: 'Installed', included: 'Included' } as const;
+  const CHIP = { inuse: 'In use', installed: 'Installed', included: 'Included',
+                 stale: 'Update needed' } as const;
+
+  /** Re-download a voice whose model build this version no longer ships. */
+  const updateKokoro = async (v: StoredVoice) => {
+    const info = kokoroVoiceById(kokoroVoiceName(v.id));
+    if (!info) { setError(`Cannot update ${labelFor(v.id)}: not in the catalogue.`); return; }
+    await getKokoro(info);
+  };
 
   /** A stored voice's display name and its one meta line, from whichever
    *  catalogue it came from; falls back to what was stored for side-loads. */
@@ -261,7 +269,7 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
    */
   const card = (o: {
     id: string; name: string; meta: ReactNode; rec?: boolean;
-    chip?: 'inuse' | 'installed' | 'included' | null;
+    chip?: 'inuse' | 'installed' | 'included' | 'stale' | null;
     warn?: ReactNode; actions: ReactNode;
   }) => (
     <div className={`vcard${o.chip === 'inuse' ? ' is-current' : ''}`} key={o.id}>
@@ -293,7 +301,24 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
   );
 
   /** What you can do with a voice you already have. */
-  const installedActions = (v: StoredVoice) => (
+  const installedActions = (v: StoredVoice) => (engine.kokoroStale(v) ? (
+    <>
+      <button className="btn sm primary" disabled={!!busy}
+              onClick={() => void updateKokoro(v)}>
+        {busy?.id === v.id
+          ? <>{fmtBytes(busy.loaded)} / {fmtBytes(busy.total)}</>
+          : <><IcDownload /> Update voice</>}
+      </button>
+      <button className="btn sm danger spacer" title={`Delete ${labelFor(v.id)}`}
+              onClick={async () => {
+                if (!confirm(`Delete ${labelFor(v.id)}?`)) return;
+                await engine.deleteVoice(v.id);
+                await refresh();
+              }}>
+        <IcTrash />
+      </button>
+    </>
+  ) : (
     <>
       <button className="btn sm" onClick={() => void preview(v.id)} disabled={!!previewing}>
         {previewing === v.id ? <IcSpinner /> : <IcPlay size={15} />} Preview
@@ -312,14 +337,19 @@ export function Voices(props: { settings: Settings; patch: (p: Partial<Settings>
         <IcTrash />
       </button>
     </>
-  );
+  ));
 
   const installedCard = (v: StoredVoice) => {
     const d = describe(v);
+    const stale = engine.kokoroStale(v);
     return card({
       // no "good for books" here: you already have it, so it recommends nothing
       id: v.id, name: d.name, meta: d.meta,
-      chip: props.settings.voiceId === v.id ? 'inuse' : 'installed',
+      chip: stale ? 'stale' : props.settings.voiceId === v.id ? 'inuse' : 'installed',
+      warn: stale
+        ? 'Installed with an older model that returned silent audio for some '
+          + 'sentences. Update to the fixed model (82 MB).'
+        : undefined,
       actions: installedActions(v),
     });
   };

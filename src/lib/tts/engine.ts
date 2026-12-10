@@ -231,6 +231,7 @@ class Engine {
     }
 
     const d = await db();
+    const prev = await d.get('voices', kokoroId(voice));
     await d.put('voices', {
       id: kokoroId(voice),
       name: info.name,
@@ -244,6 +245,22 @@ class Engine {
       espeak: info.espeak,
       sampleRate: KOKORO_MODEL.sampleRate,
     });
+    // Replacing a voice that pointed at a superseded model leaves that model
+    // behind; reclaim it once nothing references it.
+    if (prev?.modelId && prev.modelId !== KOKORO_MODEL.id) {
+      const freed = await deleteModelIfUnused(prev.modelId);
+      if (freed && this.workerModelId === prev.modelId) this.workerModelId = '';
+    }
+  }
+
+  /**
+   * A Kokoro voice installed against a model build this version no longer
+   * ships. It matters because the superseded fp16 build returned silence for
+   * some sentences: loading it would quietly reintroduce that, so such a
+   * voice is refused until it is re-downloaded.
+   */
+  kokoroStale(v: StoredVoice): boolean {
+    return voiceEngine(v) === 'kokoro' && (v.modelId ?? '') !== KOKORO_MODEL.id;
   }
 
   /** Store a voice from local files – lets the app work with no network at all. */
@@ -271,6 +288,12 @@ class Engine {
     const kind = voiceEngine(v);
 
     // A Piper voice *is* its model; a Kokoro voice points at a shared one.
+    if (kind === 'kokoro' && this.kokoroStale(v)) {
+      throw new Error(
+        'This voice was installed with an older model that produced silent audio '
+        + 'for some sentences. Open the Voices tab and update it.',
+      );
+    }
     const modelId = kind === 'kokoro' ? (v.modelId ?? KOKORO_MODEL.id) : id;
     const transfer: Transferable[] = [];
     const msg: Record<string, unknown> = {
